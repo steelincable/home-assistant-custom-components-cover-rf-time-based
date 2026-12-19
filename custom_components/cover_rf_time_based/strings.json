@@ -1,0 +1,83 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "New Cover Time Based (script/entity)",
+                "description": "Choose either the 3 scripts (open, close, stop) or an existing cover entity, but not both.",
+                "data": {
+                    "name": "Name",
+                    "travelling_time_up": "Open Time (s)",
+                    "travelling_time_down": "Close Time (s)",
+                    "open_script_entity_id": "Open Script",
+                    "close_script_entity_id": "Close Script",
+                    "stop_script_entity_id": "Stop Script",
+                    "cover_entity_id": "Existing Cover Entity",
+                    "send_stop_at_ends": "Send Stop at Ends",
+                    "always_confident": "Always Consider Position as Confident",
+                    "device_class": "Device Class",
+                    "availability_template": "Availability Template"
+                }
+            }
+        },
+        "error": {
+            "cover_and_scripts": "Use either a cover entity or scripts, not both",
+            "scripts_or_cover_required": "Enter the 3 scripts or 1 cover entity."
+        },
+        "abort": {
+            "already_configured": "This cover is already configured."
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Modify Cover",
+                "data": {
+                    "travelling_time_up": "Open Time (s)",
+                    "travelling_time_down": "Close Time (s)",
+                    "open_script_entity_id": "Open Script",
+                    "close_script_entity_id": "Close Script",
+                    "stop_script_entity_id": "Stop Script",
+                    "cover_entity_id": "Existing Cover Entity",
+                    "send_stop_at_ends": "Send Stop at Ends",
+                    "always_confident": "Always Consider Position as Confident",
+                    "device_class": "Device Class",
+                    "availability_template": "Availability Template"
+                }
+            }
+        },
+        "error": {
+            "cover_and_scripts": "Use either a cover entity or scripts, not both.",
+            "scripts_or_cover_required": "Enter the 3 scripts or 1 cover entity."
+        }
+    },
+    "services": {
+        "set_known_position": {
+            "name": "Set Known Position",
+            "description": "Updates the position without sending a command to the cover.",
+            "fields": {
+                "position": {
+                    "name": "Position",
+                    "description": "0 = closed, 100 = open."
+                },
+                "confident": {
+                    "name": "Confident",
+                    "description": "Position confirmed by a sensor."
+                },
+                "position_type": {
+                    "name": "Position Type",
+                    "description": "target or current."
+                }
+            }
+        },
+        "set_known_action": {
+            "name": "Set Known Action",
+            "description": "Simulates movement without sending a command.",
+            "fields": {
+                "action": {
+                    "name": "Action",
+                    "description": "open, close or stop."
+                }
+            }
+        }
+    }
+}

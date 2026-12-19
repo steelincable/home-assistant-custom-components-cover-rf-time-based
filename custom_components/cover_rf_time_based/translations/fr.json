@@ -1,0 +1,83 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "Nouveau volet temporisé",
+                "description": "Choisissez soit les 3 scripts (ouvrir, fermer, stop), soit une entité cover existante, mais pas les deux.",
+                "data": {
+                    "name": "Nom",
+                    "travelling_time_up": "Temps d'ouverture (s)",
+                    "travelling_time_down": "Temps de fermeture (s)",
+                    "open_script_entity_id": "Script d'ouverture",
+                    "close_script_entity_id": "Script de fermeture",
+                    "stop_script_entity_id": "Script d'arrêt",
+                    "cover_entity_id": "Entité cover existante",
+                    "send_stop_at_ends": "Envoyer stop aux extrémités",
+                    "always_confident": "Toujours considérer la position comme fiable",
+                    "device_class": "Classe d'appareil",
+                    "availability_template": "Template de disponibilité"
+                }
+            }
+        },
+        "error": {
+            "cover_and_scripts": "Utilisez soit une entité cover, soit des scripts, pas les deux.",
+            "scripts_or_cover_required": "Renseignez les 3 scripts ou une entité cover."
+        },
+        "abort": {
+            "already_configured": "Ce volet est déjà configuré."
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Modifier le volet",
+                "data": {
+                    "travelling_time_up": "Temps d'ouverture (s)",
+                    "travelling_time_down": "Temps de fermeture (s)",
+                    "open_script_entity_id": "Script d'ouverture",
+                    "close_script_entity_id": "Script de fermeture",
+                    "stop_script_entity_id": "Script d'arrêt",
+                    "cover_entity_id": "Entité cover existante",
+                    "send_stop_at_ends": "Envoyer stop aux extrémités",
+                    "always_confident": "Toujours considérer la position comme fiable",
+                    "device_class": "Classe d'appareil",
+                    "availability_template": "Template de disponibilité"
+                }
+            }
+        },
+        "error": {
+            "cover_and_scripts": "Utilisez soit une entité cover, soit des scripts, pas les deux.",
+            "scripts_or_cover_required": "Renseignez les 3 scripts ou une entité cover."
+        }
+    },
+    "services": {
+        "set_known_position": {
+            "name": "Définir la position connue",
+            "description": "Met à jour la position sans envoyer de commande au volet.",
+            "fields": {
+                "position": {
+                    "name": "Position",
+                    "description": "0 = fermé, 100 = ouvert."
+                },
+                "confident": {
+                    "name": "Fiable",
+                    "description": "Position confirmée par un capteur."
+                },
+                "position_type": {
+                    "name": "Type de position",
+                    "description": "target ou current."
+                }
+            }
+        },
+        "set_known_action": {
+            "name": "Définir l'action connue",
+            "description": "Simule un mouvement sans envoyer de commande.",
+            "fields": {
+                "action": {
+                    "name": "Action",
+                    "description": "open, close ou stop."
+                }
+            }
+        }
+    }
+}

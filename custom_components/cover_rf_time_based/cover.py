@@ -1,463 +1,364 @@
-"""Cover Time based, RF version."""
+"""Time based cover platform (UI configured, YAML import supported)."""
+from __future__ import annotations
+
 import logging
+import time
+from datetime import datetime, timedelta
+from typing import Any
 
 import voluptuous as vol
 
-from datetime import timedelta
-
-from homeassistant.core import callback
-from homeassistant.helpers import entity_platform
-from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.components.cover import (
-    ATTR_CURRENT_POSITION,
     ATTR_POSITION,
-    PLATFORM_SCHEMA,
-    DEVICE_CLASSES_SCHEMA,
+    PLATFORM_SCHEMA as COVER_PLATFORM_SCHEMA,
     CoverEntity,
+    CoverEntityFeature,
 )
-from homeassistant.const import (
-    CONF_NAME,
-    CONF_DEVICE_CLASS,
-    ATTR_ENTITY_ID,
-    ATTR_DEVICE_CLASS,
-    SERVICE_CLOSE_COVER,
-    SERVICE_OPEN_COVER,
-    SERVICE_STOP_COVER,
-    STATE_UNAVAILABLE,
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import TemplateError
+from homeassistant.helpers import config_validation as cv, entity_platform
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import (
+    TrackTemplate,
+    async_call_later,
+    async_track_template_result,
+    async_track_time_interval,
 )
-
-import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.helpers.config_validation import make_entity_service_schema
-from .travelcalculator import TravelCalculator
-from .travelcalculator import TravelStatus
+from homeassistant.helpers.template import Template, result_as_boolean
+
+from .const import (
+    ATTR_ACTION,
+    ATTR_CONFIDENT,
+    ATTR_POSITION_TYPE,
+    CONF_ALWAYS_CONFIDENT,
+    CONF_AVAILABILITY_TEMPLATE,
+    CONF_CLOSE_SCRIPT,
+    CONF_COVER_ENTITY,
+    CONF_DEVICE_CLASS,
+    CONF_OPEN_SCRIPT,
+    CONF_SEND_STOP_AT_ENDS,
+    CONF_STOP_SCRIPT,
+    CONF_TRAVELLING_TIME_DOWN,
+    CONF_TRAVELLING_TIME_UP,
+    DEFAULT_DEVICE_CLASS,
+    DEFAULT_TRAVEL_TIME,
+    DOMAIN,
+    SERVICE_SET_KNOWN_ACTION,
+    SERVICE_SET_KNOWN_POSITION,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-CONF_DEVICES = 'devices'
-CONF_ALIASES = 'aliases'
-CONF_TRAVELLING_TIME_DOWN = 'travelling_time_down'
-CONF_TRAVELLING_TIME_UP = 'travelling_time_up'
-CONF_SEND_STOP_AT_ENDS = 'send_stop_at_ends'
-CONF_ALWAYS_CONFIDENT = 'always_confident'
-DEFAULT_TRAVEL_TIME = 25
-DEFAULT_SEND_STOP_AT_ENDS = False
-DEFAULT_ALWAYS_CONFIDENT = False
-DEFAULT_DEVICE_CLASS = 'shutter'
-
-CONF_OPEN_SCRIPT_ENTITY_ID = 'open_script_entity_id'
-CONF_CLOSE_SCRIPT_ENTITY_ID = 'close_script_entity_id'
-CONF_STOP_SCRIPT_ENTITY_ID = 'stop_script_entity_id'
-CONF_COVER_ENTITY_ID = 'cover_entity_id'
-CONF_AVAILABILITY_TPL = 'availability_template'
-ATTR_CONFIDENT = 'confident'
-ATTR_ACTION = 'action'
-ATTR_POSITION_TYPE = 'position_type'
-ATTR_POSITION_TYPE_CURRENT = 'current'
-ATTR_POSITION_TYPE_TARGET = 'target'
-ATTR_UNCONFIRMED_STATE = 'unconfirmed_state'
-SERVICE_SET_KNOWN_POSITION = 'set_known_position'
-SERVICE_SET_KNOWN_ACTION = 'set_known_action'
-
-BASE_DEVICE_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_NAME): cv.string,
-        vol.Optional(CONF_ALIASES, default=[]): vol.All(cv.ensure_list, [cv.string]),
-        vol.Optional(CONF_TRAVELLING_TIME_DOWN, default=DEFAULT_TRAVEL_TIME): cv.positive_int,
-        vol.Optional(CONF_TRAVELLING_TIME_UP, default=DEFAULT_TRAVEL_TIME): cv.positive_int,
-        vol.Optional(CONF_SEND_STOP_AT_ENDS, default=DEFAULT_SEND_STOP_AT_ENDS): cv.boolean,
-        vol.Optional(CONF_ALWAYS_CONFIDENT, default=DEFAULT_ALWAYS_CONFIDENT): cv.boolean,
-        vol.Optional(CONF_DEVICE_CLASS, default=DEFAULT_DEVICE_CLASS): DEVICE_CLASSES_SCHEMA,
-        vol.Optional(CONF_AVAILABILITY_TPL): cv.template,
-    }
-)
-
-SCRIPT_DEVICE_SCHEMA = BASE_DEVICE_SCHEMA.extend(
-    {
-        vol.Required(CONF_OPEN_SCRIPT_ENTITY_ID): cv.entity_id,
-        vol.Required(CONF_CLOSE_SCRIPT_ENTITY_ID): cv.entity_id,
-        vol.Required(CONF_STOP_SCRIPT_ENTITY_ID): cv.entity_id,
-    }
-)
-
-COVER_DEVICE_SCHEMA = BASE_DEVICE_SCHEMA.extend(
-    {
-        vol.Required(CONF_COVER_ENTITY_ID): cv.entity_id,
-    }
-)
-
-PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
-    {
-        vol.Optional(CONF_DEVICES, default={}): vol.Schema(
-            {
-                cv.string: vol.Any(SCRIPT_DEVICE_SCHEMA, COVER_DEVICE_SCHEMA)
-            }
-        ),
-    }
-)
-
-POSITION_SCHEMA = make_entity_service_schema(
-    {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
-        vol.Required(ATTR_POSITION): cv.positive_int,
-        vol.Optional(ATTR_CONFIDENT, default=False): cv.boolean,
-        vol.Optional(ATTR_POSITION_TYPE, default=ATTR_POSITION_TYPE_TARGET): cv.string
-    }
+# Legacy YAML schema (kept only to import old configs into the UI)
+PLATFORM_SCHEMA = COVER_PLATFORM_SCHEMA.extend(
+    {vol.Required("devices"): vol.Schema({str: dict})}
 )
 
 
-ACTION_SCHEMA = make_entity_service_schema(
-    {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
-        vol.Required(ATTR_ACTION): cv.string
-    }
-)
+async def async_setup_platform(
+    hass: HomeAssistant, config, async_add_entities, discovery_info=None
+) -> None:
+    for key, dev in config["devices"].items():
+        data: dict[str, Any] = {
+            "unique_id": key,
+            "name": dev.get("name", key),
+            CONF_TRAVELLING_TIME_UP: dev.get(CONF_TRAVELLING_TIME_UP, DEFAULT_TRAVEL_TIME),
+            CONF_TRAVELLING_TIME_DOWN: dev.get(CONF_TRAVELLING_TIME_DOWN, DEFAULT_TRAVEL_TIME),
+            CONF_SEND_STOP_AT_ENDS: dev.get(CONF_SEND_STOP_AT_ENDS, False),
+            CONF_ALWAYS_CONFIDENT: dev.get(CONF_ALWAYS_CONFIDENT, False),
+            CONF_DEVICE_CLASS: dev.get(CONF_DEVICE_CLASS, DEFAULT_DEVICE_CLASS),
+        }
+        for k in (CONF_OPEN_SCRIPT, CONF_CLOSE_SCRIPT, CONF_STOP_SCRIPT,
+                  CONF_COVER_ENTITY, CONF_AVAILABILITY_TEMPLATE):
+            if dev.get(k):
+                v = dev[k]
+                data[k] = getattr(v, "template", v)
+        hass.async_create_task(
+            hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": SOURCE_IMPORT}, data=data
+            )
+        )
 
 
-DOMAIN = "cover_rf_time_based"
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    async_add_entities([TimeBasedCover(entry)])
 
-
-def devices_from_config(domain_config):
-    """Parse configuration and add cover devices."""
-    devices = []
-    for device_id, config in domain_config[CONF_DEVICES].items():
-        name = config.pop(CONF_NAME)
-        travel_time_down = config.pop(CONF_TRAVELLING_TIME_DOWN)
-        travel_time_up = config.pop(CONF_TRAVELLING_TIME_UP)
-        open_script_entity_id = config.pop(CONF_OPEN_SCRIPT_ENTITY_ID, None)
-        close_script_entity_id = config.pop(CONF_CLOSE_SCRIPT_ENTITY_ID, None)
-        stop_script_entity_id = config.pop(CONF_STOP_SCRIPT_ENTITY_ID, None)
-        cover_entity_id = config.pop(CONF_COVER_ENTITY_ID, None)
-        send_stop_at_ends = config.pop(CONF_SEND_STOP_AT_ENDS)
-        always_confident = config.pop(CONF_ALWAYS_CONFIDENT)
-        device_class = config.pop(CONF_DEVICE_CLASS)
-        availability_template = config.pop(CONF_AVAILABILITY_TPL, None)
-        device = CoverTimeBased(device_id, 
-                                name, 
-                                travel_time_down, 
-                                travel_time_up, 
-                                open_script_entity_id, 
-                                close_script_entity_id, 
-                                stop_script_entity_id, 
-                                cover_entity_id, 
-                                send_stop_at_ends, 
-                                always_confident, 
-                                device_class, 
-                                availability_template)
-        devices.append(device)
-    return devices
-
-
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Set up the cover platform."""
-    async_add_entities(devices_from_config(config))
-
-    platform = entity_platform.current_platform.get()
-
+    platform = entity_platform.async_get_current_platform()
     platform.async_register_entity_service(
-        SERVICE_SET_KNOWN_POSITION, POSITION_SCHEMA, "set_known_position"
+        SERVICE_SET_KNOWN_POSITION,
+        {
+            vol.Required(ATTR_POSITION): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional(ATTR_CONFIDENT, default=False): cv.boolean,
+            vol.Optional(ATTR_POSITION_TYPE, default="target"): vol.In(["target", "current"]),
+        },
+        "async_set_known_position",
     )
-
     platform.async_register_entity_service(
-        SERVICE_SET_KNOWN_ACTION, ACTION_SCHEMA, "set_known_action"
+        SERVICE_SET_KNOWN_ACTION,
+        {vol.Required(ATTR_ACTION): vol.In(["open", "close", "stop"])},
+        "async_set_known_action",
     )
 
 
-class CoverTimeBased(CoverEntity, RestoreEntity):
-    def __init__(self, 
-                 device_id, 
-                 name, 
-                 travel_time_down, 
-                 travel_time_up, 
-                 open_script_entity_id, 
-                 close_script_entity_id, 
-                 stop_script_entity_id, 
-                 cover_entity_id, 
-                 send_stop_at_ends, 
-                 always_confident, 
-                 device_class,
-                 availability_template):
-        """Initialize the cover."""
-        self._travel_time_down = travel_time_down
-        self._travel_time_up = travel_time_up
-        self._open_script_entity_id = open_script_entity_id
-        self._close_script_entity_id = close_script_entity_id 
-        self._stop_script_entity_id = stop_script_entity_id
-        self._cover_entity_id = cover_entity_id
-        self._send_stop_at_ends = send_stop_at_ends
-        self._always_confident = always_confident
-        self._device_class = device_class
-        self._assume_uncertain_position = not self._always_confident
-        self._target_position = 0
-        self._processing_known_position = False
-        self._unique_id = device_id
-        self._availability_template = availability_template
+class TravelCalculator:
+    """Position 0 = closed, 100 = open."""
 
-        if name:
-            self._name = name
-        else:
-            self._name = device_id
+    def __init__(self, time_up: float, time_down: float) -> None:
+        self.time_up = float(time_up)
+        self.time_down = float(time_down)
+        self._pos = 0.0
+        self._start_pos = 0.0
+        self._target: float | None = None
+        self._t0 = 0.0
+        self._dir = 0
 
-        self._unsubscribe_auto_updater = None
-
-        self.tc = TravelCalculator(self._travel_time_down, self._travel_time_up)
-
-    async def async_added_to_hass(self):
-        """ Only cover position and confidence in that matters."""
-        """ The rest is calculated from this attribute.        """
-        old_state = await self.async_get_last_state()
-        _LOGGER.debug(self._name + ': ' + 'async_added_to_hass :: oldState %s', old_state)
-        if (old_state is not None and self.tc is not None and old_state.attributes.get(ATTR_CURRENT_POSITION) is not None):
-            self.tc.set_position(int(old_state.attributes.get(ATTR_CURRENT_POSITION)))
-        if (old_state is not None and old_state.attributes.get(ATTR_UNCONFIRMED_STATE) is not None and not self._always_confident):
-         if type(old_state.attributes.get(ATTR_UNCONFIRMED_STATE)) == bool:
-           self._assume_uncertain_position = old_state.attributes.get(ATTR_UNCONFIRMED_STATE)
-         else:
-           self._assume_uncertain_position = str(old_state.attributes.get(ATTR_UNCONFIRMED_STATE)) == str(True)
-
-
-    def _handle_stop(self):
-        """Handle stop button press"""
-        if self.tc.is_traveling():
-            _LOGGER.debug(self._name + ': ' + '_handle_stop :: button stops cover')
-            self.tc.stop()
-            self.stop_auto_updater()
+    def set_position(self, pos: float) -> None:
+        self._pos = max(0.0, min(100.0, float(pos)))
+        self._target = None
+        self._dir = 0
 
     @property
-    def unconfirmed_state(self):
-        """Return the assume state as a string to persist through restarts."""
-        return str(self._assume_uncertain_position)
+    def traveling(self) -> bool:
+        return self._target is not None
 
     @property
-    def available(self):
-        """Return availability based on external template. Always available if no template specified."""
-        if self._availability_template is None:
-            return True
-        else:
-            self._availability_template.hass = self.hass
-            return self._availability_template.async_render()
+    def direction(self) -> int:
+        return self._dir
 
     @property
-    def name(self):
-        """Return the name of the cover."""
-        return self._name
+    def target(self) -> float | None:
+        return self._target
+
+    def current(self) -> float:
+        if self._target is None:
+            return self._pos
+        elapsed = time.monotonic() - self._t0
+        rate = 100.0 / (self.time_up if self._dir > 0 else self.time_down)
+        pos = self._start_pos + self._dir * rate * elapsed
+        if self._dir > 0:
+            return min(pos, self._target)
+        return max(pos, self._target)
+
+    def start(self, target: float) -> None:
+        self._pos = self.current()
+        self._start_pos = self._pos
+        self._target = float(target)
+        self._dir = 1 if target > self._pos else -1
+        self._t0 = time.monotonic()
+
+    def stop(self) -> None:
+        self._pos = self.current()
+        self._target = None
+        self._dir = 0
+
+    def remaining(self) -> float:
+        if self._target is None:
+            return 0.0
+        rate = 100.0 / (self.time_up if self._dir > 0 else self.time_down)
+        return abs(self._target - self.current()) / rate
+
+
+class TimeBasedCover(CoverEntity, RestoreEntity):
+    _attr_has_entity_name = False
+    _attr_should_poll = False
+    _attr_supported_features = (
+        CoverEntityFeature.OPEN
+        | CoverEntityFeature.CLOSE
+        | CoverEntityFeature.STOP
+        | CoverEntityFeature.SET_POSITION
+    )
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        c = entry.data
+        self._attr_name = c["name"]
+        self._attr_unique_id = entry.unique_id or entry.entry_id
+        self._attr_device_class = c.get(
+            CONF_DEVICE_CLASS, DEFAULT_DEVICE_CLASS)
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, self._attr_unique_id)}, name=c["name"]
+        )
+        self._open = c.get(CONF_OPEN_SCRIPT)
+        self._close = c.get(CONF_CLOSE_SCRIPT)
+        self._stop = c.get(CONF_STOP_SCRIPT)
+        self._cover = c.get(CONF_COVER_ENTITY)
+        self._send_stop_at_ends = c.get(CONF_SEND_STOP_AT_ENDS, False)
+        self._always_confident = c.get(CONF_ALWAYS_CONFIDENT, False)
+        self._avail_tpl = c.get(CONF_AVAILABILITY_TEMPLATE)
+        self._attr_available = True
+        self._confident = False
+        self._calc = TravelCalculator(
+            c.get(CONF_TRAVELLING_TIME_UP, DEFAULT_TRAVEL_TIME),
+            c.get(CONF_TRAVELLING_TIME_DOWN, DEFAULT_TRAVEL_TIME),
+        )
+        self._unsub_tick: CALLBACK_TYPE | None = None
+        self._unsub_end: CALLBACK_TYPE | None = None
+
+    # ---------- lifecycle ----------
+    async def async_added_to_hass(self) -> None:
+        if (old := await self.async_get_last_state()) is not None:
+            pos = old.attributes.get("current_position")
+            if pos is not None:
+                self._calc.set_position(float(pos))
+
+        if self._avail_tpl:
+            tpl = Template(self._avail_tpl, self.hass)
+
+            @callback
+            def _tpl_cb(event, updates) -> None:
+                res = updates.pop().result
+                self._attr_available = (
+                    False if isinstance(
+                        res, TemplateError) else result_as_boolean(res)
+                )
+                self.async_write_ha_state()
+
+            tracker = async_track_template_result(
+                self.hass, [TrackTemplate(tpl, None)], _tpl_cb
+            )
+            self.async_on_remove(tracker.async_remove)
+            tracker.async_refresh()
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_timers()
+
+    def _cancel_timers(self) -> None:
+        if self._unsub_tick:
+            self._unsub_tick()
+            self._unsub_tick = None
+        if self._unsub_end:
+            self._unsub_end()
+            self._unsub_end = None
+
+    # ---------- state ----------
+    @property
+    def assumed_state(self) -> bool:
+        return not (self._always_confident or self._confident)
 
     @property
-    def unique_id(self):
-        """Return the unique id."""
-        return "cover_rf_timebased_uuid_" + self._unique_id
+    def current_cover_position(self) -> int:
+        return round(self._calc.current())
 
     @property
-    def device_class(self):
-        """Return the device class of the cover."""
-        return self._device_class
+    def is_opening(self) -> bool:
+        return self._calc.traveling and self._calc.direction > 0
 
     @property
-    def extra_state_attributes(self):
-        """Return the device state attributes."""
-        attr = {}
-        if self._travel_time_down is not None:
-            attr[CONF_TRAVELLING_TIME_DOWN] = self._travel_time_down
-        if self._travel_time_up is not None:
-            attr[CONF_TRAVELLING_TIME_UP] = self._travel_time_up 
-        attr[ATTR_UNCONFIRMED_STATE] = str(self._assume_uncertain_position)
-        return attr
+    def is_closing(self) -> bool:
+        return self._calc.traveling and self._calc.direction < 0
 
     @property
-    def current_cover_position(self):
-        """Return the current position of the cover."""
-        return self.tc.current_position()
+    def is_closed(self) -> bool:
+        return self.current_cover_position == 0
 
-    @property
-    def is_opening(self):
-        """Return if the cover is opening or not."""
-        return self.tc.is_traveling() and \
-               self.tc.travel_direction == TravelStatus.DIRECTION_UP
+    # ---------- commands to the real cover ----------
+    async def _send(self, action: str) -> None:
+        if self._cover:
+            await self.hass.services.async_call(
+                "cover", f"{action}_cover", {"entity_id": self._cover}, blocking=False
+            )
+            return
+        script = {"open": self._open, "close": self._close,
+                  "stop": self._stop}[action]
+        if script:
+            await self.hass.services.async_call(
+                "script", "turn_on", {"entity_id": script}, blocking=False
+            )
 
-    @property
-    def is_closing(self):
-        """Return if the cover is closing or not."""
-        return self.tc.is_traveling() and \
-               self.tc.travel_direction == TravelStatus.DIRECTION_DOWN
+    # ---------- movement ----------
+    async def _travel_to(self, target: int, send: bool = True) -> None:
+        cur = self._calc.current()
+        if self._calc.traveling:
+            self._calc.stop()
+            self._cancel_timers()
+            if send:
+                await self._send("stop")
+            cur = self._calc.current()
+        if round(cur) == target:
+            self.async_write_ha_state()
+            return
+        if send:
+            await self._send("open" if target > cur else "close")
+        self._calc.start(target)
+        self._unsub_tick = async_track_time_interval(
+            self.hass, self._tick, timedelta(seconds=1)
+        )
 
-    @property
-    def is_closed(self):
-        """Return if the cover is closed."""
-        return self.tc.is_closed()
+        @callback
+        def _end(_now: datetime) -> None:
+            self._arrived(send)
 
-    @property
-    def assumed_state(self):
-        """Return True unless we have set position with confidence through send_know_position service."""
-        return self._assume_uncertain_position
- 
-    async def async_set_cover_position(self, **kwargs):
-       """Move the cover to a specific position."""
-       if ATTR_POSITION in kwargs:
-           self._target_position = kwargs[ATTR_POSITION]
-           _LOGGER.debug(self._name + ': ' + 'async_set_cover_position: %d', self._target_position)
-           await self.set_position(self._target_position)
-
-    async def async_close_cover(self, **kwargs):
-        """Turn the device close."""
-        _LOGGER.debug(self._name + ': ' + 'async_close_cover')
-        self.tc.start_travel_down()
-        self._target_position = 0
-
-        self.start_auto_updater()
-        await self._async_handle_command(SERVICE_CLOSE_COVER)
-
-    async def async_open_cover(self, **kwargs):
-        """Turn the device open."""
-        _LOGGER.debug(self._name + ': ' + 'async_open_cover')
-        self.tc.start_travel_up()
-        self._target_position = 100
-
-        self.start_auto_updater()
-        await self._async_handle_command(SERVICE_OPEN_COVER)
-
-    async def async_stop_cover(self, **kwargs):
-        """Turn the device stop."""
-        _LOGGER.debug(self._name + ': ' + 'async_stop_cover')
-        self._handle_stop()
-        await self._async_handle_command(SERVICE_STOP_COVER)
-
-    async def set_position(self, position):
-        _LOGGER.debug(self._name + ': ' + 'set_position')
-        """Move cover to a designated position."""
-        current_position = self.tc.current_position()
-        _LOGGER.debug(self._name + ': ' + 'set_position :: current_position: %d, new_position: %d',
-                      current_position, position)
-        command = None
-        if position < current_position:
-            command = SERVICE_CLOSE_COVER
-        elif position > current_position:
-            command = SERVICE_OPEN_COVER
-        if command is not None:
-            self.start_auto_updater()
-            self.tc.start_travel(position)
-            _LOGGER.debug(self._name + ': ' + 'set_position :: command %s', command)
-            await self._async_handle_command(command)
-
-        return
-
-    def start_auto_updater(self):
-        """Start the autoupdater to update HASS while cover is moving."""
-        _LOGGER.debug(self._name + ': ' + 'start_auto_updater')
-        if self._unsubscribe_auto_updater is None:
-            _LOGGER.debug(self._name + ': ' + 'init _unsubscribe_auto_updater')
-            interval = timedelta(seconds=0.1)
-            self._unsubscribe_auto_updater = async_track_time_interval(
-                self.hass, self.auto_updater_hook, interval)
-
-    @callback
-    def auto_updater_hook(self, now):
-        """Call for the autoupdater."""
-        _LOGGER.debug(self._name + ': ' + 'auto_updater_hook')
-        self.async_schedule_update_ha_state()
-        if self.position_reached():
-            _LOGGER.debug(self._name + ': ' + 'auto_updater_hook :: position_reached')
-            self.stop_auto_updater()
-        self.hass.async_create_task(self.auto_stop_if_necessary())
-
-    def stop_auto_updater(self):
-        """Stop the autoupdater."""
-        _LOGGER.debug(self._name + ': ' + 'stop_auto_updater')
-        if self._unsubscribe_auto_updater is not None:
-            self._unsubscribe_auto_updater()
-            self._unsubscribe_auto_updater = None
-
-    def position_reached(self):
-        """Return if cover has reached its final position."""
-        return self.tc.position_reached()
-
-    async def set_known_action(self, **kwargs):
-        """We want to do a few things when we get a position"""
-        action = kwargs[ATTR_ACTION]
-        if action not in ["open","close","stop"]:
-          raise ValueError("action must be one of open, close or cover.")
-        if action == "stop":
-          self._handle_stop()
-          return
-        if action == "open":
-          self.tc.start_travel_up()
-          self._target_position = 100
-        if action == "close":
-          self.tc.start_travel_down()
-          self._target_position = 0
-        self.start_auto_updater()
-
-    async def set_known_position(self, **kwargs):
-        """We want to do a few things when we get a position"""
-        position = kwargs[ATTR_POSITION]
-        confident = kwargs[ATTR_CONFIDENT] if ATTR_CONFIDENT in kwargs else False
-        position_type = kwargs[ATTR_POSITION_TYPE] if ATTR_POSITION_TYPE in kwargs else ATTR_POSITION_TYPE_TARGET
-        if position_type not in [ATTR_POSITION_TYPE_TARGET, ATTR_POSITION_TYPE_CURRENT]:
-          raise ValueError(ATTR_POSITION_TYPE + " must be one of %s, %s", ATTR_POSITION_TYPE_TARGET,ATTR_POSITION_TYPE_CURRENT)
-        _LOGGER.debug(self._name + ': ' + 'set_known_position :: position  %d, confident %s, position_type %s, self.tc.is_traveling%s', position, str(confident), position_type, str(self.tc.is_traveling()))
-        self._assume_uncertain_position = not confident if not self._always_confident else False
-        self._processing_known_position = True
-        if position_type == ATTR_POSITION_TYPE_TARGET:
-          self._target_position = position
-          position = self.current_cover_position
-
-
-        if self.tc.is_traveling():
-          self.tc.set_position(position)
-          self.tc.start_travel(self._target_position)
-          self.start_auto_updater()
-        else:
-          if position_type == ATTR_POSITION_TYPE_TARGET:
-            self.tc.start_travel(self._target_position)
-            self.start_auto_updater()
-          else:
-            _LOGGER.debug(self._name + ': ' + 'set_known_position :: non_traveling position  %d, confident %s, position_type %s', position, str(confident), position_type)
-            self.tc.set_position(position)
-
-    async def auto_stop_if_necessary(self):
-        """Do auto stop if necessary."""
-        current_position = self.tc.current_position()
-        if self.position_reached() and not self._processing_known_position:
-            self.tc.stop()
-            if (current_position > 0) and (current_position < 100):
-                _LOGGER.debug(self._name + ': ' + 'auto_stop_if_necessary :: current_position between 1 and 99 :: calling stop command')
-                await self._async_handle_command(SERVICE_STOP_COVER)
-            else:
-                if self._send_stop_at_ends:
-                    _LOGGER.debug(self._name + ': ' + 'auto_stop_if_necessary :: send_stop_at_ends :: calling stop command')
-                    await self._async_handle_command(SERVICE_STOP_COVER)
-
-    async def _async_handle_command(self, command, *args):
-        """We have cover.* triggered command. Reset assumed state and known_position processsing and execute"""
-        self._assume_uncertain_position = not self._always_confident
-        self._processing_known_position = False
-        cmd = "UNKNOWN"
-        if command == "close_cover":
-            cmd = "DOWN"
-            self._state = False
-            if self._cover_entity_id is not None:
-                await self.hass.services.async_call("cover", "close_cover", {"entity_id": self._cover_entity_id}, False)
-            else:
-                await self.hass.services.async_call("homeassistant", "turn_on", {"entity_id": self._close_script_entity_id}, False)
-
-        elif command == "open_cover":
-            cmd = "UP"
-            self._state = True
-            if self._cover_entity_id is not None:
-                await self.hass.services.async_call("cover", "open_cover", {"entity_id": self._cover_entity_id}, False)
-            else:
-                await self.hass.services.async_call("homeassistant", "turn_on", {"entity_id": self._open_script_entity_id}, False)
-
-        elif command == "stop_cover":
-            cmd = "STOP"
-            self._state = True
-            if self._cover_entity_id is not None:
-                await self.hass.services.async_call("cover", "stop_cover", {"entity_id": self._cover_entity_id}, False)
-            else:
-                await self.hass.services.async_call("homeassistant", "turn_on", {"entity_id": self._stop_script_entity_id}, False)
-
-        _LOGGER.debug(self._name + ': ' + '_async_handle_command :: %s', cmd)
-
-        # Update state of entity
+        self._unsub_end = async_call_later(
+            self.hass, self._calc.remaining() + 0.05, _end
+        )
         self.async_write_ha_state()
 
-# END
+    @callback
+    def _arrived(self, send: bool) -> None:
+        self.hass.async_create_task(self._async_arrived(send))
+
+    @callback
+    def _tick(self, now: datetime) -> None:
+        self.async_write_ha_state()
+
+    def _arrived(self, send: bool) -> None:
+        self.hass.async_create_task(self._async_arrived(send))
+
+    async def _async_arrived(self, send: bool) -> None:
+        target = self._calc.target
+        self._cancel_timers()
+        if target is None:
+            return
+        self._calc.set_position(target)
+        at_end = target in (0, 100)
+        if send and (self._send_stop_at_ends or not at_end):
+            await self._send("stop")
+        self.async_write_ha_state()
+
+    async def async_open_cover(self, **kwargs: Any) -> None:
+        await self._travel_to(100)
+
+    async def async_close_cover(self, **kwargs: Any) -> None:
+        await self._travel_to(0)
+
+    async def async_set_cover_position(self, **kwargs: Any) -> None:
+        await self._travel_to(int(kwargs[ATTR_POSITION]))
+
+    async def async_stop_cover(self, **kwargs: Any) -> None:
+        self._calc.stop()
+        self._cancel_timers()
+        await self._send("stop")
+        self.async_write_ha_state()
+
+    # ---------- custom services ----------
+    async def async_set_known_position(
+        self, position: int, confident: bool = False, position_type: str = "target"
+    ) -> None:
+        self._confident = confident
+        if position_type == "current":
+            if self._calc.traveling:
+                tgt = self._calc.target
+                self._calc.set_position(position)
+                self._cancel_timers()
+                if tgt is not None and round(tgt) != position:
+                    await self._travel_to(int(tgt), send=False)
+                    return
+            else:
+                self._calc.set_position(position)
+            self.async_write_ha_state()
+        else:
+            await self._travel_to(position, send=False)
+
+    async def async_set_known_action(self, action: str) -> None:
+        if action == "stop":
+            self._calc.stop()
+            self._cancel_timers()
+            self.async_write_ha_state()
+        elif action == "open":
+            await self._travel_to(100, send=False)
+        elif action == "close":
+            await self._travel_to(0, send=False)
